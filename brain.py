@@ -46,9 +46,12 @@ async def chat(history: list[tuple[str, str]], system_prompt: str) -> str:
         top_p=0.95,
         presence_penalty=0.6,
         frequency_penalty=0.35,
-        max_tokens=350,
+        max_tokens=700,
     )
     text = (response.choices[0].message.content or "").strip()
+    # некоторые модели-«думатели» оставляют размышления в тексте — срезаем их
+    if "</think>" in text:
+        text = text.split("</think>")[-1].strip()
     if not text:
         raise RuntimeError("пустой ответ модели")
     return text
