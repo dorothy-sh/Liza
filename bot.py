@@ -175,7 +175,16 @@ async def on_text(message: Message, bot: Bot):
         await memory.add_message(uid, "user", text)
         count = await memory.count_user_messages(uid)
 
-        await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+        # «печатает…» на всё время ожидания ответа модели (индикатор живёт ~5 c — обновляем)
+        async def keep_typing():
+            try:
+                while True:
+                    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+                    await asyncio.sleep(4)
+            except asyncio.CancelledError:
+                raise
+
+        typing_task = asyncio.create_task(keep_typing())
 
         history = await memory.recent_messages(uid, config.CONTEXT_LIMIT)
         name = await memory.user_name(uid, (message.from_user.first_name or "").strip())
@@ -186,6 +195,8 @@ async def on_text(message: Message, bot: Bot):
         except Exception as e:
             log.error("Модель не ответила (%s: %s) — отвечаю запасной фразой", type(e).__name__, e)
             reply = random.choice(FALLBACK_REPLIES)
+        finally:
+            typing_task.cancel()
 
         await memory.add_message(uid, "assistant", reply)
         for chunk in split_for_telegram(reply):

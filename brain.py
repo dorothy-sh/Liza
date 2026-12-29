@@ -23,7 +23,7 @@ def client() -> AsyncOpenAI:
         _client = AsyncOpenAI(
             base_url=config.LLM_BASE_URL,
             api_key=config.LLM_API_KEY or "missing",
-            timeout=30,      # таймаут на HTTP-запрос
+            timeout=20,      # таймаут на HTTP-запрос (меньше — быстрее fallback при сбое API)
             max_retries=0,   # повторы делаем сами, с экспоненциальной паузой
         )
     return _client
@@ -78,10 +78,10 @@ async def chat(history: list[tuple[str, str]], system_prompt: str) -> str:
     response = await _call_with_retry(lambda: client().chat.completions.create(
         model=config.LLM_MODEL,
         messages=messages,
-        temperature=0.95,
+        temperature=1.0,        # [ИЗМЕНЕНО] 0.95 -> 1.0: смелее и разнообразнее
         top_p=0.95,
-        presence_penalty=0.6,
-        frequency_penalty=0.35,
+        presence_penalty=0.7,   # [ИЗМЕНЕНО] 0.6 -> 0.7
+        frequency_penalty=0.4,  # [ИЗМЕНЕНО] 0.35 -> 0.4
         max_tokens=700,
         **_thinking_kwargs(),
     ))
