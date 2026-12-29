@@ -78,10 +78,10 @@ async def chat(history: list[tuple[str, str]], system_prompt: str) -> str:
     response = await _call_with_retry(lambda: client().chat.completions.create(
         model=config.LLM_MODEL,
         messages=messages,
-        temperature=1.0,        # [ИЗМЕНЕНО] 0.95 -> 1.0: смелее и разнообразнее
+        temperature=0.95,       # [ОТКАТ] к 7a87742
         top_p=0.95,
-        presence_penalty=0.7,   # [ИЗМЕНЕНО] 0.6 -> 0.7
-        frequency_penalty=0.4,  # [ИЗМЕНЕНО] 0.35 -> 0.4
+        presence_penalty=0.6,   # [ОТКАТ] к 7a87742
+        frequency_penalty=0.35, # [ОТКАТ] к 7a87742
         max_tokens=700,
         **_thinking_kwargs(),
     ))
