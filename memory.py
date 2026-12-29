@@ -6,6 +6,7 @@
 - служебное состояние (когда последний раз писала первой).
 """
 import asyncio
+import difflib
 import random
 import sqlite3
 import time
@@ -118,7 +119,10 @@ class Memory:
         existing = [f.lower() for f in await self.facts(user_id)]
         low = fact.lower()
         for e in existing:
-            if low == e or low in e or e in low:
+            # дубликат: точное совпадение или почти совпадающий текст
+            # (подстроку намеренно НЕ проверяем — «Люблю кошек» не должно
+            #  блокировать «Люблю кошек и собак»)
+            if low == e or difflib.SequenceMatcher(None, low, e).ratio() >= 0.9:
                 return False
         await self._call(
             "INSERT INTO facts (user_id, fact, created_at) VALUES (?, ?, ?)",
@@ -160,14 +164,14 @@ class Memory:
 
     async def users_to_poke(self, hours: float) -> list[int]:
         """Люди, молчащие дольше `hours` часов, которым Лиза ещё не писала после их последнего сообщения."""
-        cutoff = time.time() - hours * 3600
+        cutoff = int(time.time() - hours * 3600)
         rows = await self._call(
             """
             SELECT m.user_id, MAX(m.created_at) AS last_seen
             FROM messages m
             WHERE m.role = 'user'
             GROUP BY m.user_id
-            HAVING last_seen <= datetime(?, 'unixepoch')
+            HAVING MAX(CAST(strftime('%s', m.created_at) AS INTEGER)) <= ?
             """,
             (cutoff,),
             fetch="all",

@@ -7,6 +7,7 @@
 import asyncio
 import logging
 import random
+import time
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -17,7 +18,7 @@ from aiogram.types import Message
 import brain
 import config
 from memory import Memory
-from persona import FALLBACK_REPLIES, POKE_FACT_PREFIX, POKE_PHRASES
+from persona import FALLBACK_REPLIES, FLOOD_REPLY, POKE_FACT_PREFIX, POKE_PHRASES
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,10 +41,63 @@ HELP_TEXT = (
 )
 
 
+# антифлуд: время последнего сообщения от каждого пользователя (монотонные часы)
+_last_msg_at: dict[int, float] = {}
+# блокировки на пользователя: его сообщения обрабатываются строго по очереди
+_user_locks: dict[int, asyncio.Lock] = {}
+# ссылки на фоновые задачи, чтобы их не собрал сборщик мусора
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _lock_for(user_id: int) -> asyncio.Lock:
+    """Лениво создаёт блокировку для конкретного пользователя."""
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
 def split_for_telegram(text: str) -> list[str]:
-    if len(text) <= config.REPLY_MAX_CHARS:
-        return [text]
-    return [text[i : i + config.REPLY_MAX_CHARS] for i in range(0, len(text), config.REPLY_MAX_CHARS)]
+    """Нарезка длинного текста для Telegram: сначала по абзацам, затем по строкам,
+    затем по предложениям — и только в крайнем случае по длине.
+    Каждый кусок <= REPLY_MAX_CHARS, пустые отбрасываются."""
+    limit = config.REPLY_MAX_CHARS
+    if len(text) <= limit:
+        return [text] if text.strip() else []
+
+    def hard_cut(chunk: str) -> list[str]:
+        # крайний случай: режем по длине, стараясь не рвать слово
+        parts: list[str] = []
+        while len(chunk) > limit:
+            cut = chunk.rfind(" ", 0, limit)
+            if cut <= 0:
+                cut = limit
+            parts.append(chunk[:cut].rstrip())
+            chunk = chunk[cut:].lstrip()
+        parts.append(chunk)
+        return parts
+
+    chunks: list[str] = [text]
+    for sep in ("\n\n", "\n", ". ", "! ", "? "):
+        if all(len(c) <= limit for c in chunks):
+            break
+        refined: list[str] = []
+        for chunk in chunks:
+            if len(chunk) <= limit:
+                refined.append(chunk)
+                continue
+            pieces = chunk.split(sep)
+            if sep not in ("\n\n", "\n") and len(pieces) > 1:
+                # ". " / "! " / "? ": возвращаем знак препинания на место
+                pieces = [p + sep.strip() for p in pieces[:-1]] + [pieces[-1]]
+            refined.extend(pieces)
+        chunks = refined
+
+    result: list[str] = []
+    for chunk in chunks:
+        result.extend(hard_cut(chunk))
+    return [p.strip() for p in result if p.strip()]
 
 
 async def ensure_name_fact(message: Message) -> None:
@@ -103,29 +157,45 @@ async def on_text(message: Message, bot: Bot):
     uid = message.from_user.id
     text = message.text.strip()
 
-    await ensure_name_fact(message)
-    await memory.add_message(uid, "user", text)
-    count = await memory.count_user_messages(uid)
+    # антифлуд: если сообщение пришло меньше чем через 1.5 сек после предыдущего
+    now = time.monotonic()
+    prev = _last_msg_at.get(uid, 0.0)
+    _last_msg_at[uid] = now
+    if now - prev < 1.5:
+        await message.answer(FLOOD_REPLY)
+        return
 
-    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    # слишком длинное сообщение обрезаем
+    if len(text) > 4000:
+        text = text[:4000]
 
-    history = await memory.recent_messages(uid, config.CONTEXT_LIMIT)
-    name = await memory.user_name(uid, (message.from_user.first_name or "").strip())
-    facts = await memory.facts(uid)
+    # сообщения одного пользователя обрабатываем по очереди
+    async with _lock_for(uid):
+        await ensure_name_fact(message)
+        await memory.add_message(uid, "user", text)
+        count = await memory.count_user_messages(uid)
 
-    try:
-        reply = await brain.chat(history, brain.build_system_prompt(name, facts))
-    except Exception as e:
-        log.error("Модель не ответила (%s: %s) — отвечаю запасной фразой", type(e).__name__, e)
-        reply = random.choice(FALLBACK_REPLIES)
+        await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
 
-    await memory.add_message(uid, "assistant", reply)
-    for chunk in split_for_telegram(reply):
-        await message.answer(chunk)
+        history = await memory.recent_messages(uid, config.CONTEXT_LIMIT)
+        name = await memory.user_name(uid, (message.from_user.first_name or "").strip())
+        facts = await memory.facts(uid)
 
-    # периодическое «осмысление» диалога — Лиза выписывает факты о человеке
-    if count and count % config.FACTS_EVERY_N_MSGS == 0:
-        asyncio.create_task(learn_about(uid))
+        try:
+            reply = await brain.chat(history, brain.build_system_prompt(name, facts))
+        except Exception as e:
+            log.error("Модель не ответила (%s: %s) — отвечаю запасной фразой", type(e).__name__, e)
+            reply = random.choice(FALLBACK_REPLIES)
+
+        await memory.add_message(uid, "assistant", reply)
+        for chunk in split_for_telegram(reply):
+            await message.answer(chunk)
+
+        # периодическое «осмысление» диалога — Лиза выписывает факты о человеке
+        if count and count % config.FACTS_EVERY_N_MSGS == 0:
+            t = asyncio.create_task(learn_about(uid))
+            _bg_tasks.add(t)
+            t.add_done_callback(_bg_tasks.discard)
 
 
 @router.message(F.chat.type == "private", F.sticker)

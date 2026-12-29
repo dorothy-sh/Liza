@@ -1,7 +1,16 @@
+# секреты
+.env
+
+# виртуальное окружение и кэш python
 .venv/
 __pycache__/
 *.pyc
-.env
-*.db
-*.db-*
+
+# база памяти и логи
+liza_memory.db
+liza_memory.db-wal
+liza_memory.db-shm
 liza.log
+
+# тестовые артефакты
+_test_memory.db*

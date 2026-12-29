@@ -14,6 +14,10 @@ LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1").st
 LLM_API_KEY: str = os.getenv("LLM_API_KEY", "").strip()
 LLM_MODEL: str = os.getenv("LLM_MODEL", "deepseek/deepseek-chat-v3.1:free").strip()
 
+# «Размышления» модели (reasoning). 1 = включены (медленнее, глубже),
+# 0 = отключены (быстрее — обычный чат). Для NVIDIA NIM/Qwen шлём enable_thinking=false
+LLM_THINKING: bool = os.getenv("LLM_THINKING", "0") == "1"
+
 # --- Память ---
 DB_PATH: Path = Path(__file__).parent / "liza_memory.db"
 CONTEXT_LIMIT: int = int(os.getenv("CONTEXT_LIMIT", "24"))   # сообщений в краткосрочной памяти

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 
+import openai
 from openai import AsyncOpenAI
 
 import config
@@ -12,6 +13,9 @@ log = logging.getLogger(__name__)
 
 _client: AsyncOpenAI | None = None
 
+# статусы, на которые имеет смысл повторить запрос
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
 
 def client() -> AsyncOpenAI:
     global _client
@@ -19,10 +23,42 @@ def client() -> AsyncOpenAI:
         _client = AsyncOpenAI(
             base_url=config.LLM_BASE_URL,
             api_key=config.LLM_API_KEY or "missing",
-            timeout=90,
-            max_retries=1,
+            timeout=30,      # таймаут на HTTP-запрос
+            max_retries=0,   # повторы делаем сами, с экспоненциальной паузой
         )
     return _client
+
+
+def _thinking_kwargs() -> dict:
+    """Параметры отключения «размышлений» модели (LLM_THINKING=0 — быстрый чат)."""
+    if config.LLM_THINKING:
+        return {}
+    # так умеют модели на NVIDIA NIM (Qwen и др.)
+    return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+
+async def _call_with_retry(make_request):
+    """До 3 попыток; при 429/5xx и сетевых сбоях (включая таймаут) — пауза 1с, 2с.
+    Последний сбой пробрасываем — bot.py выдаст запасную фразу."""
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            return await make_request()
+        except openai.APIStatusError as e:
+            if e.status_code not in RETRYABLE_STATUS:
+                raise
+            last_exc = e
+        except openai.APIConnectionError as e:  # включает и APITimeoutError
+            last_exc = e
+        if attempt == 2:
+            assert last_exc is not None
+            raise last_exc
+        pause = 2 ** attempt  # 1, 2, 4 секунды
+        log.warning(
+            "LLM не ответила (попытка %d/3: %s: %s) — жду %d с и повторяю",
+            attempt + 1, type(last_exc).__name__, last_exc, pause,
+        )
+        await asyncio.sleep(pause)
 
 
 def build_system_prompt(name: str, facts: list[str]) -> str:
@@ -39,7 +75,7 @@ async def chat(history: list[tuple[str, str]], system_prompt: str) -> str:
     """Спрашивает у модели ответ. history — список (роль, текст). Бросает исключение при сбое."""
     messages = [{"role": "system", "content": system_prompt}]
     messages += [{"role": role, "content": content} for role, content in history]
-    response = await client().chat.completions.create(
+    response = await _call_with_retry(lambda: client().chat.completions.create(
         model=config.LLM_MODEL,
         messages=messages,
         temperature=0.95,
@@ -47,7 +83,8 @@ async def chat(history: list[tuple[str, str]], system_prompt: str) -> str:
         presence_penalty=0.6,
         frequency_penalty=0.35,
         max_tokens=700,
-    )
+        **_thinking_kwargs(),
+    ))
     text = (response.choices[0].message.content or "").strip()
     # некоторые модели-«думатели» оставляют размышления в тексте — срезаем их
     if "</think>" in text:
@@ -71,12 +108,13 @@ FACTS_PROMPT = """\
 
 async def extract_facts(dialogue: str) -> list[str]:
     """Раз в N сообщений Лиза «осмысливает» разговор и сохраняет факты."""
-    response = await client().chat.completions.create(
+    response = await _call_with_retry(lambda: client().chat.completions.create(
         model=config.LLM_MODEL,
         messages=[{"role": "user", "content": FACTS_PROMPT.format(dialogue=dialogue)}],
         temperature=0.1,
         max_tokens=250,
-    )
+        **_thinking_kwargs(),
+    ))
     raw = response.choices[0].message.content or ""
     start, end = raw.find("["), raw.rfind("]")
     if start == -1 or end == -1 or end <= start:
